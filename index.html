@@ -203,11 +203,11 @@
     <div class="gk-row" style="display:flex; gap:12px; flex-wrap:wrap;">
       <div style="flex:1; min-width:140px;">
         <label>1st half keeper</label>
-        <select id="gk1" onchange="refreshStartingSubs()"></select>
+        <select id="gk1" onchange="refreshStartingSubs(); refreshPriority()"></select>
       </div>
       <div style="flex:1; min-width:140px;">
         <label>2nd half keeper</label>
-        <select id="gk2" onchange="refreshStartingSubs()"></select>
+        <select id="gk2" onchange="refreshStartingSubs(); refreshPriority()"></select>
       </div>
     </div>
     <div class="hint">Pick the <b>same player in both</b> for one keeper all game, or
@@ -269,6 +269,14 @@
       give different players a start each week. They rejoin the rotation straight
       after and still get their fair share of minutes.</div>
     <div id="startSubs" class="subpick-grid"></div>
+  </div>
+
+  <div class="card">
+    <h2>7. Priority for extra minutes (optional)</h2>
+    <div class="hint" style="margin-top:0; margin-bottom:8px;">Minutes are always
+      shared as equally as possible. When they <b>can&rsquo;t</b> be split exactly
+      equally, the players you tick here get the spare minutes. Change it each match.</div>
+    <div id="prioritySubs" class="subpick-grid"></div>
   </div>
 
   <button class="go" onclick="generate()">Generate Substitution Plan</button>
@@ -509,6 +517,7 @@ function refreshKeeperOptions() {
     if (present.map(String).includes(prev)) sel.value = prev;
   });
   refreshStartingSubs();
+  refreshPriority();
 }
 
 // Build the "who starts on the bench" checkboxes. A player can be a starting
@@ -553,6 +562,46 @@ function getStartingSubs() {
     .map(cb => parseInt(cb.value, 10));
 }
 
+// Build the "priority for extra minutes" checkboxes: every present player who
+// plays outfield at some point (so not a one-keeper-all-game player). Ticks are
+// kept when the list is rebuilt, like the starting subs.
+function refreshPriority() {
+  const box = document.getElementById("prioritySubs");
+  if (!box) return;
+  const present = presentIndexes();
+  const gk1 = parseInt(document.getElementById("gk1").value, 10);
+  const gk2 = parseInt(document.getElementById("gk2").value, 10);
+  const prev = getPriority();
+  const candidates = present.filter(i => !(gk1 === gk2 && i === gk1));
+
+  box.innerHTML = "";
+  if (candidates.length === 0) {
+    box.innerHTML = "<div class='hint'>Pick the players and keeper(s) first.</div>";
+    return;
+  }
+  candidates.forEach(i => {
+    const label = document.createElement("label");
+    label.className = "subpick";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.className = "priority-cb";
+    cb.value = i;
+    if (prev.includes(i)) cb.checked = true;
+    const span = document.createElement("span");
+    span.textContent = names[i];
+    label.appendChild(cb);
+    label.appendChild(span);
+    box.appendChild(label);
+  });
+}
+
+// The player indexes currently ticked for priority.
+function getPriority() {
+  return Array.from(document.querySelectorAll(".priority-cb"))
+    .filter(cb => cb.checked)
+    .map(cb => parseInt(cb.value, 10));
+}
+
 // ---- Rotation: balance playing time across everyone ----
 // gk1 keeps the 1st half, gk2 the 2nd. If gk1 === gk2 it's one keeper all game.
 //
@@ -572,9 +621,13 @@ function getStartingSubs() {
 // They rejoin the normal fair rotation immediately after, and the balancing
 // gives them their minutes back over the rest of the game. Any you pick that
 // can't sit out (e.g. a keeper, or too many to leave 4 on the pitch) are ignored.
-function buildPlan(present, gk1, gk2, slotMin, balanceMode, startingSubs) {
+// `priority` (optional) is a list of player indexes who get the spare minutes
+// when an exactly equal split isn't possible. When it is possible, they're
+// treated the same as everyone else.
+function buildPlan(present, gk1, gk2, slotMin, balanceMode, startingSubs, priority) {
   balanceMode = (balanceMode === "total") ? "total" : "outfield";
   const startSubSet = new Set(startingSubs || []);
+  const prioritySet = new Set(priority || []);
   const slotsPerHalf = HALF_MIN / slotMin;      // 4 (5 min) or 2 (10 min)
   const totalSlots = slotsPerHalf * 2;
   const sameKeeper = (gk1 === gk2);
@@ -607,17 +660,7 @@ function buildPlan(present, gk1, gk2, slotMin, balanceMode, startingSubs) {
     ? (i) => mins[i] + gkBanked[i]
     : (i) => mins[i];
 
-  // Fair target per player.
-  //   outfield mode: the 4 outfield spots over the game, shared by the pool.
-  //   total mode:    all pitch time (outfield spots + the 2 goal "spots" = the
-  //                  keeper slots) shared by the pool, i.e. everyone's fair
-  //                  share of TOTAL minutes.
   const outfieldSlotUnits = OUTFIELD * totalSlots;      // 32 at 5-min, 16 at 10-min
-  const goalSlotUnits = sameKeeper ? 0 : totalSlots;    // 2 keepers => goal is shared pitch time
-  const slotUnits = (balanceMode === "total")
-    ? outfieldSlotUnits + goalSlotUnits
-    : outfieldSlotUnits;
-  const fairTarget = slotUnits * slotMin / pool.length;
 
   // Minimum outfield SLOTS every available player must get (5 min floor).
   // At 5-min slots that's 1 slot; at 10-min slots it rounds up to 1 slot. Each player in
@@ -625,6 +668,48 @@ function buildPlan(present, gk1, gk2, slotMin, balanceMode, startingSubs) {
   const minSlots = Math.ceil(MIN_OUTFIELD_MIN / slotMin);
   const slotsPlayed = {};                       // outfield slots played so far
   pool.forEach(i => slotsPlayed[i] = 0);
+
+  const keeperAt = (t) => (t < slotsPerHalf) ? gk1 : gk2;
+
+  // Starting subs actually held out of the FIRST slot: never so many that fewer
+  // than the 4 outfield spots remain. If too many are nominated, only as many as
+  // can sit out (keeping 4 on the pitch) are benched, in squad order.
+  const heldBack = new Set();
+  if (startSubSet.size) {
+    const firstAvailable = pool.filter(i => i !== gk1);
+    const canBench = Math.max(0, firstAvailable.length - OUTFIELD);
+    firstAvailable.forEach(i => {
+      if (startSubSet.has(i) && heldBack.size < canBench) heldBack.add(i);
+    });
+  }
+
+  // Fair target per player, in outfield slots, worked out up front.
+  // Everyone starts on the floor; then each remaining outfield slot goes to
+  // whoever is currently lowest on the balanced quantity (outfield minutes, or
+  // outfield + goal minutes in "total" mode) and can still play more. That
+  // shares the minutes as equally as possible. Only when players are tied (the
+  // split can't be exactly equal) does priority decide, then the random jitter.
+  const cap = {};                               // most outfield slots they could play
+  const target = {};
+  pool.forEach(i => {
+    let c = 0;
+    for (let t = 0; t < totalSlots; t++) if (i !== keeperAt(t)) c++;
+    if (heldBack.has(i)) c--;
+    cap[i] = c;
+    target[i] = Math.min(minSlots, c);
+  });
+  const level = (i) => target[i] * slotMin + (balanceMode === "total" ? gkBanked[i] : 0);
+  let spare = outfieldSlotUnits - pool.reduce((n, i) => n + target[i], 0);
+  while (spare > 0) {
+    const open = pool.filter(i => target[i] < cap[i]);
+    if (!open.length) break;
+    open.sort((a, b) =>
+      (level(a) - level(b)) ||
+      (prioritySet.has(b) - prioritySet.has(a)) ||
+      (jitter[a] - jitter[b]));
+    target[open[0]]++;
+    spare--;
+  }
 
   const slots = [];
   for (let s = 0; s < totalSlots; s++) {
@@ -643,21 +728,15 @@ function buildPlan(present, gk1, gk2, slotMin, balanceMode, startingSubs) {
     // so many that fewer than the 4 outfield spots remain. If you nominate too
     // many, only as many as can sit out (keeping 4 on the pitch) are benched.
     let available = fullAvailable;
-    if (s === 0 && startSubSet.size) {
-      const canBench = Math.max(0, fullAvailable.length - OUTFIELD);
-      let benched = 0;
-      available = fullAvailable.filter(i => {
-        if (startSubSet.has(i) && benched < canBench) { benched++; return false; }
-        return true;
-      });
+    if (s === 0 && heldBack.size) {
+      available = fullAvailable.filter(i => !heldBack.has(i));
     }
 
     // Outfield slots this player could still play AFTER this one.
     const futureAfter = (i) => {
       let c = 0;
       for (let t = s + 1; t < totalSlots; t++) {
-        const k = (t < slotsPerHalf) ? gk1 : gk2;
-        if (i !== k) c++;
+        if (i !== keeperAt(t)) c++;
       }
       return c;
     };
@@ -671,21 +750,26 @@ function buildPlan(present, gk1, gk2, slotMin, balanceMode, startingSubs) {
     // have to be on now. This guarantees the 10-min minimum where possible.
     const mustPlayNow = (i) => needForFloor(i) > 0 && needForFloor(i) >= (futureAfter(i) + 1);
 
-    // Urgency: how far below the fair target this player would stay if they
-    // played ALL their remaining future slots but NOT this one. Higher = must
-    // play now (e.g. a 2nd-half keeper whose only outfield chances are in the
-    // 1st half). This is what keeps the keepers from being stranded.
-    const urgency = (i) => fairTarget - (total(i) + futureAfter(i) * slotMin);
+    // Slots still needed to reach this player's target.
+    const need = (i) => target[i] - slotsPlayed[i];
+
+    // Urgency: how many slots short of their target this player would stay if
+    // they played ALL their remaining future slots but NOT this one. Higher =
+    // must play now (e.g. a 2nd-half keeper whose only outfield chances are in
+    // the 1st half). This is what keeps the keepers from being stranded.
+    const urgency = (i) => need(i) - futureAfter(i);
 
     // Selection order:
-    //  1. Players who MUST play now to hit their 10-min floor (hard priority).
+    //  1. Players who MUST play now to hit their 5-min floor (hard priority).
     //  2. Then players still below the floor at all (soft priority).
-    //  3. Then most urgent on fair-share, then lowest total, then random.
+    //  3. Then players still short of their target, most urgent first,
+    //     then lowest total, then random.
     const spots = Math.min(OUTFIELD, available.length);
     const chosen = [...available]
       .sort((a, b) =>
         (mustPlayNow(b) - mustPlayNow(a)) ||
         (needForFloor(b) > 0) - (needForFloor(a) > 0) ||
+        (need(b) > 0) - (need(a) > 0) ||
         (urgency(b) - urgency(a)) ||
         (total(a) - total(b)) ||
         (jitter[a] - jitter[b]))
@@ -726,7 +810,8 @@ function generate() {
   const balanceModeEl = document.querySelector('input[name="balanceMode"]:checked');
   const balanceMode = balanceModeEl ? balanceModeEl.value : "outfield";
   const startingSubs = getStartingSubs();
-  const { slots, mins, pool, sameKeeper } = buildPlan(present, gk1, gk2, slotMin, balanceMode, startingSubs);
+  const priority = getPriority();
+  const { slots, mins, pool, sameKeeper } = buildPlan(present, gk1, gk2, slotMin, balanceMode, startingSubs, priority);
 
   // --- Fixture label (opponent / date) ---
   const opponent = (document.getElementById("opponent").value || "").trim();
@@ -846,6 +931,7 @@ function generate() {
   rows.forEach(r => {
     const isKeeper = r.gk > 0;
     html += '<tr><td>' + esc(names[r.i]) + (isKeeper ? ' <span class="gk-badge">(GK)</span>' : '') +
+      (priority.includes(r.i) ? ' \u2B50' : '') +
       '</td><td class="mins">' + r.outfield + "'" + '</td>' +
       '<td class="mins gk-badge">' + (r.gk ? r.gk + "'" : "\u2014") + '</td>' +
       '<td class="mins total-ok">' + r.total + "'" + '</td></tr>';
