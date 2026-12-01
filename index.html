@@ -222,9 +222,12 @@
       <select id="interval">
         <option value="5">Every 5 minutes (more swaps, most equal)</option>
         <option value="10">Every 10 minutes (fewer swaps, simpler)</option>
+        <option value="best">Best split (sub times worked out for the most even minutes)</option>
       </select>
     </div>
-    <div class="hint">Shorter intervals share minutes more evenly but mean more subs to make.</div>
+    <div class="hint">Shorter intervals share minutes more evenly but mean more subs to make.
+      <b>Best split</b> picks whole-minute sub times (at most 8 stops, keeper change
+      at half-time) that share the minutes as evenly as possible, with the fewest stops.</div>
   </div>
 
   <div class="card">
@@ -784,6 +787,160 @@ function buildPlan(present, gk1, gk2, slotMin, balanceMode, startingSubs, priori
   return { slots, mins, pool, sameKeeper, balanceMode };
 }
 
+// ---- "Best split": sub times chosen for the most even minutes ----
+// Same rules as buildPlan (keepers, balance mode, 5-min floor, starting subs,
+// priority), but the sub times aren't fixed. Returns the same shape as buildPlan.
+//
+// 1. Per-player targets in whole MINUTES: everyone starts on the floor, then
+//    each of the 160 outfield minutes goes to whoever is lowest on the balanced
+//    quantity and can still play more (ties: priority, then random). That's the
+//    most even split possible in whole minutes.
+// 2. Lay the 4 outfield spots end to end (4 x 40 = 160 minutes) and give each
+//    player one unbroken stretch of their target length along it. A stretch
+//    that runs past the end of one spot carries on at the start of the next
+//    (they're on at the end of the game and at the start, never twice at once).
+//    Every place a stretch ends is a sub time. The order of the stretches is
+//    searched to respect the keepers' halves and the starting subs, and to use
+//    the fewest sub stops (half-time always counts as one).
+// If no order fits (or it would need more than 8 stops), the random tie-break
+// is re-rolled and tried again; if that still fails, fall back to the more
+// even of the 5- and 10-minute plans.
+const MAX_STOPS = 8;
+function buildBestPlan(present, gk1, gk2, balanceMode, startingSubs, priority) {
+  balanceMode = (balanceMode === "total") ? "total" : "outfield";
+  const GAME = HALF_MIN * 2;
+  const startSubSet = new Set(startingSubs || []);
+  const prioritySet = new Set(priority || []);
+  const sameKeeper = (gk1 === gk2);
+  const pool = present.filter(i => !(sameKeeper && i === gk1));
+  const jitter = {};
+  pool.forEach(i => jitter[i] = Math.random());
+  const gkBanked = {};
+  pool.forEach(i => gkBanked[i] = (i === gk1 ? HALF_MIN : 0) + (i === gk2 ? HALF_MIN : 0));
+
+  // Starting subs held out at kick-off: same rule as buildPlan.
+  const heldBack = new Set();
+  if (startSubSet.size) {
+    const firstAvailable = pool.filter(i => i !== gk1);
+    const canBench = Math.max(0, firstAvailable.length - OUTFIELD);
+    firstAvailable.forEach(i => {
+      if (startSubSet.has(i) && heldBack.size < canBench) heldBack.add(i);
+    });
+  }
+
+  // "gk1" plays outfield only in the 2nd half, "gk2" only in the 1st.
+  const kind = (i) => sameKeeper ? "out" : (i === gk1 ? "gk1" : (i === gk2 ? "gk2" : "out"));
+  const cap = {};
+  pool.forEach(i => cap[i] = (kind(i) === "out" ? GAME : HALF_MIN) - (heldBack.has(i) ? 1 : 0));
+
+  // Can a stretch of this type start at position p along the 160-minute line?
+  const fits = (g, p) => {
+    const off = p % GAME, end = off + g.len;
+    if (g.kind === "gk1") return off >= HALF_MIN && end <= GAME;   // 2nd half only
+    if (g.kind === "gk2" && end > HALF_MIN) return false;           // 1st half only
+    if (g.held && (off === 0 || end > GAME)) return false;          // not on at kick-off
+    return true;
+  };
+
+  // The line is really a circle: the first stretch can start at any minute r
+  // of the first spot, and the last one then wraps round to finish at r.
+  let best = null, bestStart = 0, bestStops = MAX_STOPS + 1;
+  let types = [], left = [];
+  const order = [], marks = new Set();
+  const stopsNow = () => marks.size + (marks.has(HALF_MIN) ? 0 : 1);
+  let r = 0;
+  const search = (p) => {
+    if (bestStops === 1 || stopsNow() >= bestStops) return;
+    if (p === r + OUTFIELD * GAME) { bestStops = stopsNow(); best = order.slice(); bestStart = r; return; }
+    for (let k = 0; k < types.length; k++) {
+      if (!left[k] || !fits(types[k], p)) continue;
+      const b = (p + types[k].len) % GAME;
+      const added = b !== 0 && !marks.has(b);
+      if (added) marks.add(b);
+      left[k]--; order.push(k);
+      search(p + types[k].len);
+      order.pop(); left[k]++;
+      if (added) marks.delete(b);
+    }
+  };
+
+  // Which tied player gets a spare minute can decide whether any order fits,
+  // so if none does, re-roll the random tie-break (priority still comes first)
+  // and try again a few times.
+  for (let attempt = 0; attempt < 10 && !best; attempt++) {
+    if (attempt) pool.forEach(i => jitter[i] = Math.random());
+    const target = {};
+    pool.forEach(i => target[i] = Math.min(MIN_OUTFIELD_MIN, cap[i]));
+    const level = (i) => target[i] + (balanceMode === "total" ? gkBanked[i] : 0);
+    let spare = OUTFIELD * GAME - pool.reduce((n, i) => n + target[i], 0);
+    while (spare > 0) {
+      const open = pool.filter(i => target[i] < cap[i]);
+      if (!open.length) break;
+      open.sort((a, b) =>
+        (level(a) - level(b)) ||
+        (prioritySet.has(b) - prioritySet.has(a)) ||
+        (jitter[a] - jitter[b]));
+      target[open[0]]++;
+      spare--;
+    }
+
+    // Players who are interchangeable for the search (same kind, held-back
+    // flag and target) are grouped, so each distinct order is only tried once.
+    const groups = {};
+    pool.forEach(i => {
+      const key = kind(i) + (heldBack.has(i) ? "h" : "") + ":" + target[i];
+      if (!groups[key]) groups[key] = { kind: kind(i), held: heldBack.has(i), len: target[i], players: [] };
+      groups[key].players.push(i);
+    });
+    types = Object.values(groups);
+    types.forEach(g => g.players.sort((a, b) => jitter[a] - jitter[b]));
+    left = types.map(g => g.players.length);
+    for (r = 0; r < GAME; r++) search(r);
+  }
+
+  if (!best) {
+    const spreadOf = (plan) => {
+      const v = plan.pool.map(i => plan.mins[i] + (balanceMode === "total" ? gkBanked[i] : 0));
+      return Math.max(...v) - Math.min(...v);
+    };
+    const p5 = buildPlan(present, gk1, gk2, 5, balanceMode, startingSubs, priority);
+    const p10 = buildPlan(present, gk1, gk2, 10, balanceMode, startingSubs, priority);
+    return spreadOf(p10) < spreadOf(p5) ? p10 : p5;
+  }
+
+  // Place the stretches in the chosen order.
+  const next = types.map(() => 0);
+  const stretches = [];
+  let p = bestStart;
+  best.forEach(k => {
+    const g = types[k];
+    stretches.push({ i: g.players[next[k]++], from: p, to: p + g.len });
+    p += g.len;
+  });
+  const times = [0, HALF_MIN, GAME];
+  stretches.forEach(s => { const b = s.to % GAME; if (b && !times.includes(b)) times.push(b); });
+  times.sort((a, b) => a - b);
+
+  const mins = {};
+  pool.forEach(i => mins[i] = 0);
+  const slots = [];
+  for (let n = 0; n + 1 < times.length; n++) {
+    const start = times[n], end = times[n + 1];
+    const half = start < HALF_MIN ? 1 : 2;
+    const keeperThisHalf = half === 1 ? gk1 : gk2;
+    const chosen = [];
+    for (let j = 0; j < OUTFIELD; j++) {
+      const pos = j * GAME + start;
+      chosen.push(stretches.find(s =>
+        (s.from <= pos && pos < s.to) || (s.from <= pos + OUTFIELD * GAME && pos + OUTFIELD * GAME < s.to)).i);
+    }
+    chosen.forEach(i => { mins[i] += end - start; });
+    const bench = pool.filter(i => i !== keeperThisHalf && !chosen.includes(i));
+    slots.push({ start, end, half, keeper: keeperThisHalf, chosen, bench, sameKeeper });
+  }
+  return { slots, mins, pool, sameKeeper, balanceMode };
+}
+
 function fmt(m) { return m + "'"; }
 
 function generate() {
@@ -806,12 +963,16 @@ function generate() {
   const gk2 = parseInt(document.getElementById("gk2").value, 10);
   if (isNaN(gk1) || isNaN(gk2)) { err.textContent = "Please choose the goalkeeper(s)."; return; }
 
-  const slotMin = parseInt(document.getElementById("interval").value, 10);
+  const intervalVal = document.getElementById("interval").value;
+  const bestSplit = (intervalVal === "best");
+  const slotMin = bestSplit ? "best" : parseInt(intervalVal, 10);
   const balanceModeEl = document.querySelector('input[name="balanceMode"]:checked');
   const balanceMode = balanceModeEl ? balanceModeEl.value : "outfield";
   const startingSubs = getStartingSubs();
   const priority = getPriority();
-  const { slots, mins, pool, sameKeeper } = buildPlan(present, gk1, gk2, slotMin, balanceMode, startingSubs, priority);
+  const { slots, mins, pool, sameKeeper } = bestSplit
+    ? buildBestPlan(present, gk1, gk2, balanceMode, startingSubs, priority)
+    : buildPlan(present, gk1, gk2, slotMin, balanceMode, startingSubs, priority);
 
   // --- Fixture label (opponent / date) ---
   const opponent = (document.getElementById("opponent").value || "").trim();
@@ -1166,7 +1327,8 @@ function renderHistory() {
   html += '<h3 style="font-size:0.95rem;margin:14px 0 8px;">Saved matches</h3>';
   sorted.forEach(e => {
     const opp = e.opponent ? "vs " + esc(e.opponent) : "(no opponent)";
-    const intervalTxt = e.interval ? e.interval + "-min subs" : "";
+    const intervalTxt = e.interval === "best" ? "best-split subs"
+      : (e.interval ? e.interval + "-min subs" : "");
     html += '<details style="margin-bottom:8px;border:1px solid var(--line);border-radius:8px;padding:8px;">' +
       '<summary style="cursor:pointer;font-weight:600;">' +
         _histDateLabel(e) + ' — ' + opp +
